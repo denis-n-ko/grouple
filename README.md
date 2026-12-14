@@ -16,6 +16,8 @@ Tabs from `mail.google.com` and `docs.google.com`, for example, are grouped toge
 - Assigns each domain a deterministic tab-group colour.
 - Provides a searchable popup that mirrors browser group order, supports group repositioning, keyboard navigation, and quick tab closing.
 - Includes browser-wide shortcuts to collapse, expand, or focus tab groups.
+- Switches between recently used tabs in most-recently-used order, as an alternative to the browser's left-to-right `Ctrl`+`Tab`.
+- Opens the popup's search with a double tap of `Shift`, like *Search Everywhere* in JetBrains IDEs.
 - Works independently in every open browser window.
 
 ## Install from source
@@ -39,8 +41,25 @@ Configure or resolve shortcut conflicts at `chrome://extensions/shortcuts` or `b
 | Expand all groups | `Ctrl`+`Shift`+`.` | `Ctrl`+`Shift`+`.` |
 | Focus the active group | `Ctrl`+`Shift`+`U` | `Ctrl`+`Shift`+`G` |
 | Add/remove the current tab in the WORK group | unassigned | unassigned |
+| Switch to the previously used tab | unassigned | unassigned |
+| Step forward again while switching recent tabs | unassigned | unassigned |
+| Search tabs | `Shift`, `Shift` | `Shift`, `Shift` |
 
-Chrome allows an extension to suggest only four default shortcuts, so the WORK-group toggle ships unbound; assign it at `chrome://extensions/shortcuts`.
+Chrome allows an extension to suggest only four default shortcuts, so the WORK-group toggle and the recent-tab commands ship unbound; assign them at `chrome://extensions/shortcuts` (for example `Alt`+`Q` and `Alt`+`Shift`+`Q`). `Tab` itself can't be used in an extension shortcut, so `Ctrl`+`Tab` can't be taken over.
+
+### Recent-tab switching
+
+The browser's `Ctrl`+`Tab` moves through tabs in tab-strip order. The **Switch to the previously used tab** command moves through the window's tabs in the order you last used them instead:
+
+- Press it once to jump to the tab you were on before; press it again a moment later to jump back.
+- Press it repeatedly in quick succession (within about a second) to reach older tabs. Overshot? **Step forward** goes back one step within the same run.
+- When you stop pressing, the tab you landed on becomes the most recent one. Tabs you flicked past on the way keep their place.
+
+Extensions can't tell when a held modifier key is released, which is why a pause, rather than letting go of the key, ends a run. Each window keeps its own order.
+
+### Double-Shift search
+
+Tap `Shift` twice quickly on any web page to open the popup with its search box focused. It only fires on two bare `Shift` taps, so typing capitals, `Shift`+click, and `Ctrl`+`Shift` shortcuts are unaffected. It relies on the content script and on `chrome.action.openPopup` (Chrome 127 or later), so it does not work on `chrome://` pages, the new-tab page, the Chrome Web Store, the PDF viewer, while the address bar has focus, or in tabs opened before the extension was loaded. Use the popup shortcut there.
 
 When the popup is open, use `Ctrl`+`Shift`+`[` and `Ctrl`+`Shift`+`]` to collapse and expand visible groups, arrow keys to navigate, and `Enter` to open a group or activate a tab. Use `Alt`+`↑` / `Alt`+`↓` or `Cmd`+`↑` / `Cmd`+`↓` on macOS to move the focused group up or down in the browser tab strip. Left and right arrows collapse or expand a focused group.
 
@@ -75,7 +94,7 @@ Grouple has no network requests, analytics, accounts, or remote code. It process
 | `tabGroups` | Create, update, and inspect browser tab groups. |
 | `storage` | Save domain-separation and WORK-group preferences locally. |
 | `contextMenus` | Add the "Open link in WORK group" item to the link context menu. |
-| Content script on all sites | Detect `Cmd`/`Ctrl`+`Alt`+click on links. It reads only the clicked link's URL and sends nothing anywhere else. |
+| Content script on all sites | Detect `Cmd`/`Ctrl`+`Alt`+click on links and a double tap of `Shift`. It reads only the clicked link's URL and whether `Shift` was tapped on its own; it records no other keys and sends nothing anywhere else. |
 
 ## Development
 
