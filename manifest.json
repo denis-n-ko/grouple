@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Grouple",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Automatically groups open tabs by domain name",
   "permissions": ["tabs", "tabGroups", "storage", "contextMenus"],
   "commands": {
@@ -35,6 +35,12 @@
     },
     "toggle-tab-work-group": {
       "description": "Add the current tab to the manual group (or take it out)"
+    },
+    "recent-tab-previous": {
+      "description": "Switch to the previously used tab (press repeatedly to go further back)"
+    },
+    "recent-tab-next": {
+      "description": "Step forward again while switching between recently used tabs"
     }
   },
   "background": {

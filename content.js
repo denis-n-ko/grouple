@@ -7,6 +7,8 @@
  * navigation and hand the URL to the service worker, which opens it directly
  * inside the manual group. No other modifier combination is touched, so every
  * native click shortcut keeps working.
+ *
+ * It also turns a double tap of Shift into "open the popup's search" (below).
  */
 
 /** True for the modifier combo that means "send this link to the manual group". */
@@ -52,3 +54,50 @@ document.addEventListener('click', (event) => {
     /* extension context invalidated – ignore */
   }
 }, true);
+
+// ── Double-Shift → search popup ──────────────────────────────────────────────
+// Like "Search Everywhere" in JetBrains IDEs: tap Shift twice quickly to open
+// the popup, whose search box is focused on open. A tap only counts if Shift
+// was pressed and released on its own — typing a capital letter, Shift+click
+// or Ctrl+Shift+… chords break the sequence, so normal typing never fires it.
+
+const DOUBLE_SHIFT_WINDOW_MS = 350;
+let shiftDownClean = false; // Shift is down and nothing else has happened yet
+let lastShiftTapAt = 0;
+
+function resetShiftSequence() {
+  shiftDownClean = false;
+  lastShiftTapAt = 0;
+}
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Shift') {
+    if (!event.repeat) {
+      shiftDownClean = !(event.ctrlKey || event.altKey || event.metaKey);
+    }
+    if (!shiftDownClean) lastShiftTapAt = 0;
+    return;
+  }
+  resetShiftSequence();
+}, true);
+
+window.addEventListener('keyup', (event) => {
+  if (event.key !== 'Shift') return;
+  if (!shiftDownClean) return;
+  shiftDownClean = false;
+
+  const now = performance.now();
+  if (lastShiftTapAt && now - lastShiftTapAt <= DOUBLE_SHIFT_WINDOW_MS) {
+    lastShiftTapAt = 0;
+    try {
+      chrome.runtime.sendMessage({ action: 'openSearchPopup' }).catch(() => {});
+    } catch {
+      /* extension context invalidated – ignore */
+    }
+  } else {
+    lastShiftTapAt = now;
+  }
+}, true);
+
+window.addEventListener('mousedown', resetShiftSequence, true);
+window.addEventListener('blur', resetShiftSequence);

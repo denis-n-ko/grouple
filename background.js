@@ -447,6 +447,171 @@ chrome.tabs.onDetached.addListener((tabId, detachInfo) => {
   scheduleRegroup(detachInfo.oldWindowId);
 });
 
+// ── Most-recently-used tab switching ─────────────────────────────────────────
+// Chrome's own Ctrl+Tab walks the tab strip left to right, and extensions can
+// neither rebind Ctrl+Tab nor see when a held modifier is released. So the
+// recent-tab commands emulate an Alt+Tab-style switcher with a time window:
+// each press within MRU_CYCLE_WINDOW_MS steps one tab deeper into a snapshot
+// of the window's recency order; once the presses stop, the tab you landed on
+// becomes the most recent one. A single press therefore flips between the two
+// latest tabs, and quick repeated presses reach older ones.
+//
+// The order is kept per window in chrome.storage.session so it survives the
+// service worker being shut down. Tabs it doesn't know yet (e.g. after a
+// browser restart) are ranked by the browser's own tab.lastAccessed.
+
+const STORAGE_MRU_KEY = 'mruByWindow';
+const MRU_CYCLE_WINDOW_MS = 900;
+
+/** windowId → tabIds, most recent first. */
+let mruByWindow = new Map();
+
+const mruReady = chrome.storage.session.get({ [STORAGE_MRU_KEY]: {} }).then((data) => {
+  const stored = data[STORAGE_MRU_KEY] || {};
+  for (const [windowId, tabIds] of Object.entries(stored)) {
+    if (Array.isArray(tabIds)) mruByWindow.set(Number(windowId), tabIds);
+  }
+}).catch(console.error);
+
+function saveMru() {
+  chrome.storage.session.set({
+    [STORAGE_MRU_KEY]: Object.fromEntries(mruByWindow),
+  }).catch(console.error);
+}
+
+function mruForget(tabId, windowId) {
+  const list = mruByWindow.get(windowId);
+  if (!list) return;
+  const i = list.indexOf(tabId);
+  if (i !== -1) list.splice(i, 1);
+}
+
+function mruTouch(tabId, windowId) {
+  mruForget(tabId, windowId);
+  if (!mruByWindow.has(windowId)) mruByWindow.set(windowId, []);
+  mruByWindow.get(windowId).unshift(tabId);
+}
+
+/**
+ * The cycle in progress, or null:
+ * { windowId, order: tabIds (snapshot, active tab first), index, expected: Set, timer }
+ * `expected` holds tabs we activated ourselves and whose onActivated event
+ * hasn't arrived yet, so those events don't count as the user's own visits.
+ */
+let mruCycle = null;
+
+function endMruCycle() {
+  if (!mruCycle) return;
+  clearTimeout(mruCycle.timer);
+  const { windowId, order, index } = mruCycle;
+  mruCycle = null;
+  // Only the tab the user settled on counts as visited; the ones flicked past
+  // on the way keep their place in the order.
+  mruTouch(order[index], windowId);
+  saveMru();
+}
+
+/** Active tab first, then every other tab in the window by recency. */
+async function buildMruOrder(activeTab) {
+  await mruReady;
+  const tabs = await chrome.tabs.query({ windowId: activeTab.windowId });
+  const known = mruByWindow.get(activeTab.windowId) || [];
+  const rank = new Map(known.map((id, i) => [id, i]));
+
+  const rest = tabs.filter(t => t.id !== activeTab.id).sort((a, b) => {
+    const ra = rank.has(a.id) ? rank.get(a.id) : Infinity;
+    const rb = rank.has(b.id) ? rank.get(b.id) : Infinity;
+    if (ra !== rb) return ra - rb;
+    return (b.lastAccessed || 0) - (a.lastAccessed || 0) || a.index - b.index;
+  });
+  return [activeTab.id, ...rest.map(t => t.id)];
+}
+
+/**
+ * Steps through the window's tabs in most-recently-used order.
+ * direction 1 goes to older tabs, -1 back towards newer ones (to undo an
+ * overshoot within the same cycle).
+ */
+async function cycleRecentTabs(direction) {
+  const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!activeTab) return;
+
+  const continuing = mruCycle
+    && mruCycle.windowId === activeTab.windowId
+    && mruCycle.order[mruCycle.index] === activeTab.id;
+
+  if (!continuing) {
+    endMruCycle();
+    const order = await buildMruOrder(activeTab);
+    if (order.length < 2) return;
+    mruCycle = { windowId: activeTab.windowId, order, index: 0, expected: new Set(), timer: null };
+  }
+
+  const cycle = mruCycle;
+  while (cycle.order.length > 1) {
+    const len = cycle.order.length;
+    const nextIndex = ((cycle.index + direction) % len + len) % len;
+    const tabId = cycle.order[nextIndex];
+    cycle.expected.add(tabId);
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+      cycle.index = nextIndex;
+      break;
+    } catch {
+      // Closed since the snapshot was taken — drop it and try the next one.
+      cycle.expected.delete(tabId);
+      cycle.order.splice(nextIndex, 1);
+      if (nextIndex < cycle.index) cycle.index--;
+    }
+  }
+
+  if (mruCycle !== cycle) return; // ended by a user action meanwhile
+  clearTimeout(cycle.timer);
+  cycle.timer = setTimeout(endMruCycle, MRU_CYCLE_WINDOW_MS);
+}
+
+// Key repeat or fast presses can fire commands faster than a step completes;
+// run them one after another so each sees the previous step's result.
+let recentTabQueue = Promise.resolve();
+function queueRecentTabStep(direction) {
+  recentTabQueue = recentTabQueue
+    .then(() => cycleRecentTabs(direction))
+    .catch(console.error);
+}
+
+chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
+  if (mruCycle && mruCycle.windowId === windowId && mruCycle.expected.delete(tabId)) {
+    return; // our own step through the cycle, not a visit
+  }
+  // The user picked a tab some other way: abandon the cycle where it stands.
+  endMruCycle();
+  await mruReady;
+  mruTouch(tabId, windowId);
+  saveMru();
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId, { windowId, isWindowClosing }) => {
+  await mruReady;
+  if (isWindowClosing) {
+    mruByWindow.delete(windowId);
+  } else {
+    mruForget(tabId, windowId);
+  }
+  saveMru();
+});
+
+chrome.tabs.onDetached.addListener(async (tabId, { oldWindowId }) => {
+  await mruReady;
+  mruForget(tabId, oldWindowId);
+  saveMru();
+});
+
+chrome.windows.onRemoved.addListener(async (windowId) => {
+  await mruReady;
+  mruByWindow.delete(windowId);
+  saveMru();
+});
+
 // ── Global keyboard commands ─────────────────────────────────────────────────
 // Bound in manifest.json "commands"; users can rebind at brave://extensions/shortcuts.
 
@@ -494,6 +659,10 @@ chrome.commands.onCommand.addListener((command) => {
     focusActiveTabGroup().catch(console.error);
   } else if (command === 'toggle-tab-work-group') {
     toggleActiveTabInWorkGroup().catch(console.error);
+  } else if (command === 'recent-tab-previous') {
+    queueRecentTabStep(1);
+  } else if (command === 'recent-tab-next') {
+    queueRecentTabStep(-1);
   }
 });
 
@@ -566,6 +735,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.action === 'releaseWorkGroup') {
     releaseWorkGroup(message.windowId)
       .then(released => sendResponse({ ok: true, released }))
+      .catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  } else if (message.action === 'openSearchPopup') {
+    // Double-Shift in a page (content.js). openPopup needs Chrome 127+; on
+    // older browsers it rejects and the regular popup shortcut still works.
+    const windowId = sender.tab ? sender.tab.windowId : undefined;
+    chrome.action.openPopup(windowId != null ? { windowId } : {})
+      .then(() => sendResponse({ ok: true }))
       .catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
   } else if (message.action === 'closeWorkGroup') {
