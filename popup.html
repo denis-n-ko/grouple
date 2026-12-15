@@ -131,7 +131,8 @@
       line-height: 1.4;
     }
 
-    #shortcut-hint kbd {
+    #shortcut-hint kbd,
+    .switcher-hint kbd {
       font-family: inherit;
       font-size: 10px;
       border: 1px solid var(--border-hover);
@@ -544,6 +545,71 @@
       flex-shrink: 0;
     }
 
+    /* ── Recent-tab switcher (JetBrains-style Ctrl+Tab) ──────────────────── */
+    #switcher-view { display: none; padding: 10px 12px 12px; }
+    body.switcher-mode #switcher-view { display: block; }
+    body.switcher-mode .content { display: none; }
+
+    .switcher-heading {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+      letter-spacing: 0.02em;
+    }
+
+    #switcher-list:focus { outline: none; }
+
+    #switcher-list {
+      list-style: none;
+      max-height: 420px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border-hover) transparent;
+    }
+
+    .switcher-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    .switcher-item.selected {
+      background: var(--accent-subtle);
+      border-color: var(--accent);
+    }
+
+    .switcher-item .tab-title { flex: 1; }
+    .switcher-item.current .tab-title { color: var(--text-muted); }
+
+    .switcher-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 110px;
+      font-size: 10px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .switcher-group .dot { width: 7px; height: 7px; box-shadow: none; }
+
+    .switcher-hint {
+      margin-top: 8px;
+      font-size: 10px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    /* ── "Recent" section at the top of the normal list ─────────────────── */
+    .recent-li .group-header .domain { color: var(--text-secondary); }
+
     /* ── Chrome tab group colour swatches ────────────────────────────────── */
     .color-blue   { background: #4a9eff; }
     .color-red    { background: #ff5f5f; }
@@ -567,6 +633,12 @@
       </svg>
     </button>
   </header>
+
+  <div id="switcher-view">
+    <p class="switcher-heading">Recent tabs</p>
+    <ul id="switcher-list" role="listbox" aria-label="Recently used tabs"></ul>
+    <p class="switcher-hint">Keep holding the modifier and press the shortcut again to move down (<kbd>Shift</kbd> or arrows to go up) · release to switch · <kbd>Enter</kbd> or click · <kbd>Esc</kbd> to cancel · start typing to search</p>
+  </div>
 
   <div class="content">
     <div id="settings-panel">
@@ -625,7 +697,8 @@
       <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>]</kbd> unfold all ·
       <kbd>Alt</kbd>/<kbd>⌘</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> move group<br />
       <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+click a link · open it in <span id="shortcut-work-name">WORK</span><br />
-      <span id="toggle-work-hint"></span>
+      <span id="toggle-work-hint"></span><br />
+      <span id="recent-tabs-hint"></span>
     </p>
 
     <ul id="groups-list"></ul>
