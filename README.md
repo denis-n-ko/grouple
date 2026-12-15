@@ -49,13 +49,16 @@ Chrome allows an extension to suggest only four default shortcuts, so the WORK-g
 
 ### Recent-tab switching
 
-The browser's `Ctrl`+`Tab` moves through tabs in tab-strip order. The **Switch to the previously used tab** command moves through the window's tabs in the order you last used them instead:
+The browser's `Ctrl`+`Tab` moves through tabs in tab-strip order. The **Switch to the previously used tab** command works like the `Ctrl`+`Tab` switcher in JetBrains IDEs, in the order you last used the window's tabs:
 
-- Press it once to jump to the tab you were on before; press it again a moment later to jump back.
-- Press it repeatedly in quick succession (within about a second) to reach older tabs. Overshot? **Step forward** goes back one step within the same run.
-- When you stop pressing, the tab you landed on becomes the most recent one. Tabs you flicked past on the way keep their place.
+- **Tap** the shortcut (press and let go) to jump straight to the tab you were on before. Tap again to jump back.
+- **Hold** the modifier (e.g. `Alt`) and a list of the window's tabs opens, most recently used first, with the previous tab selected. Press the key again (`Q` in `Alt`+`Q`) to move down; add `Shift`, use the **Step forward** shortcut, or use the arrow keys to move up. **Let go** of the modifier to switch to the selected tab.
+- In the list, `Enter` or a click also switches, `Esc` cancels, and typing any letter jumps into the normal search.
+- Only the tab you switch to counts as visited; tabs you moved past in the list keep their place. Each window keeps its own order.
 
-Extensions can't tell when a held modifier key is released, which is why a pause, rather than letting go of the key, ends a run. Each window keeps its own order.
+The popup also shows a **Recent** section above the groups with the five tabs you used last, and hides it as soon as you type a search.
+
+Extensions can only see a key being released in their own pages. So when you hold the modifier, the content script checks whether it's still down and hands over to the popup. On `chrome://` pages and the new-tab page there is no content script: there the list always opens, and you pick with `Enter` if you had already let go. If the browser can't open the popup from a shortcut (before Chrome 127), the shortcut instead steps through tabs directly, and a short pause ends the run.
 
 ### Double-Shift search
 

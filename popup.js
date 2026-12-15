@@ -19,13 +19,22 @@ const DEFAULT_GROUP_COLOR = 'grey';
 // Title of the manual group, kept in sync with background.js via storage.
 let workGroupTitle = DEFAULT_WORK_GROUP_TITLE;
 
+// The window's tab ids, most recently used first (from background.js on open).
+let mruOrder = [];
+const RECENT_SECTION_SIZE = 5;
+const RECENT_GROUP_ID = 'recent';
+let hasRenderedOnce = false;
+
 // ── Build a group / ungrouped row ────────────────────────────────────────────
 function buildGroupItem(group, groupTabs) {
   const { id, title, color } = group;
+  // The "Recent" section reuses this row: no colour dot, no group buttons,
+  // and none of the "Ungrouped" special-casing.
+  const isRecent = group.kind === 'recent';
   const isUngrouped = color === null;
   const count = groupTabs.length;
   const li = document.createElement('li');
-  li.className = 'group-li' + (isUngrouped ? ' ungrouped-li' : '');
+  li.className = 'group-li' + (isRecent ? ' recent-li' : isUngrouped ? ' ungrouped-li' : '');
 
   // ── Group header (clickable to expand/collapse) ──────────────────
   const header = document.createElement('div');
@@ -50,6 +59,7 @@ function buildGroupItem(group, groupTabs) {
   const badge = document.createElement('span');
   badge.className = 'count';
   badge.textContent = `${count} tab${count !== 1 ? 's' : ''}`;
+  if (isRecent) badge.hidden = true;
 
   const chevron = document.createElement('span');
   chevron.className = 'chevron';
@@ -120,6 +130,7 @@ function buildGroupItem(group, groupTabs) {
     tabItem.className = 'tab-item' + (tab.active ? ' active-tab' : '');
     tabItem.dataset.tabTitle = tab.title || tab.url || '';
     tabItem.dataset.tabUrl = tab.url || '';
+    tabItem.dataset.tabId = String(tab.id);
 
     const favicon = document.createElement('img');
     favicon.className = 'tab-favicon';
@@ -142,6 +153,14 @@ function buildGroupItem(group, groupTabs) {
       e.stopPropagation();
       try {
         await chrome.tabs.remove(tab.id);
+        // The tab is listed twice while it's in the Recent section too.
+        if (isRecent) {
+          await renderGroups();
+          return;
+        }
+        for (const dup of document.querySelectorAll(`.recent-li .tab-item[data-tab-id="${tab.id}"]`)) {
+          dup.remove();
+        }
         tabItem.remove();
         const remaining = tabsList.querySelectorAll('.tab-item').length;
         badge.textContent = `${remaining} tab${remaining !== 1 ? 's' : ''}`;
@@ -247,6 +266,21 @@ async function renderGroups() {
         ? `${totalTabs} tab${totalTabs !== 1 ? 's' : ''} · ${activeGroups.length} group${activeGroups.length !== 1 ? 's' : ''}`
         : `${totalTabs} tab${totalTabs !== 1 ? 's' : ''} – no groups`;
 
+      // Recently used tabs first (not the current one), like the recent
+      // files JetBrains' Search Everywhere shows before you type.
+      const tabById = new Map(tabs.map(tab => [tab.id, tab]));
+      const recentTabs = mruOrder
+        .map(id => tabById.get(id))
+        .filter(tab => tab && !tab.active)
+        .slice(0, RECENT_SECTION_SIZE);
+      if (recentTabs.length > 0) {
+        listEl.appendChild(buildGroupItem(
+          { id: RECENT_GROUP_ID, title: 'Recent', color: null, kind: 'recent' },
+          recentTabs,
+        ));
+        if (!hasRenderedOnce) expandedGroupIds.add(RECENT_GROUP_ID);
+      }
+
       // Match the browser's left-to-right tab-strip order.
       const orderedGroups = [...activeGroups].sort((a, b) =>
         Math.min(...groupTabsMap.get(a.id).map(tab => tab.index))
@@ -280,6 +314,7 @@ async function renderGroups() {
     console.error(err);
   }
 
+  hasRenderedOnce = true;
   if (searchQuery) {
     filterList(searchQuery);
   } else {
@@ -414,6 +449,11 @@ function filterList(query) {
   const ranked = [];
 
   for (const li of listEl.querySelectorAll('li.group-li')) {
+    // Search covers every tab already; Recent would only repeat some of them.
+    if (li.classList.contains('recent-li')) {
+      li.style.display = 'none';
+      continue;
+    }
     const header     = li.querySelector('.group-header');
     const groupTitle = (header.dataset.groupTitle || '').toLowerCase();
     const tabsList   = li.querySelector('.tabs-list');
@@ -607,6 +647,16 @@ function isGroupMoveShortcut(event) {
 }
 
 document.addEventListener('keydown', (e) => {
+  if (switcherActive) {
+    handleSwitcherKeydown(e);
+    return;
+  }
+  if (isSwitcherShortcut(e)) {
+    e.preventDefault();
+    switcherStep(isSwitcherShortcut(e), 'local');
+    return;
+  }
+
   const searchEl = document.getElementById('search');
   const onSearch = document.activeElement === searchEl;
 
@@ -807,22 +857,23 @@ document.getElementById('close-work-btn').addEventListener('click', async (event
   }
 });
 
-// The toggle command ships without a default key (Chrome caps suggested keys
-// at four, all taken), so show its binding — or a link to set one.
-async function renderToggleWorkHint() {
-  const hint = document.getElementById('toggle-work-hint');
-  const commands = await chrome.commands.getAll();
-  const toggle = commands.find(c => c.name === 'toggle-tab-work-group');
+// The toggle and recent-tab commands ship without a default key (Chrome caps
+// suggested keys at four, all taken), so show their binding — or a link to
+// set one.
+function renderCommandHint(hint, command, boundText, unboundText) {
   hint.replaceChildren();
 
-  if (toggle && toggle.shortcut) {
-    for (const [i, key] of toggle.shortcut.split('+').entries()) {
-      if (i > 0) hint.append('+');
+  if (command && command.shortcut) {
+    const keys = command.shortcut.includes('+')
+      ? command.shortcut.split('+')
+      : [...command.shortcut]; // macOS reports symbols, e.g. "⌥Q"
+    for (const [i, key] of keys.entries()) {
+      if (i > 0 && command.shortcut.includes('+')) hint.append('+');
       const kbd = document.createElement('kbd');
       kbd.textContent = key;
       hint.append(kbd);
     }
-    hint.append(` add/remove current tab in ${workGroupTitle}`);
+    hint.append(` ${boundText}`);
   } else {
     const link = document.createElement('a');
     link.textContent = 'Set a shortcut';
@@ -830,8 +881,24 @@ async function renderToggleWorkHint() {
       e.preventDefault();
       chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
     });
-    hint.append(link, ` to add/remove the current tab in ${workGroupTitle}`);
+    hint.append(link, ` ${unboundText}`);
   }
+}
+
+async function renderToggleWorkHint() {
+  const commands = await chrome.commands.getAll();
+  renderCommandHint(
+    document.getElementById('toggle-work-hint'),
+    commands.find(c => c.name === 'toggle-tab-work-group'),
+    `add/remove current tab in ${workGroupTitle}`,
+    `to add/remove the current tab in ${workGroupTitle}`,
+  );
+  renderCommandHint(
+    document.getElementById('recent-tabs-hint'),
+    commands.find(c => c.name === 'recent-tab-previous'),
+    'recent tabs (hold to browse)',
+    'to switch between recently used tabs',
+  );
 }
 
 document.getElementById('release-work-btn').addEventListener('click', async (event) => {
@@ -843,6 +910,288 @@ document.getElementById('release-work-btn').addEventListener('click', async (eve
   } finally {
     btn.disabled = false;
   }
+});
+
+// ── Recent-tab switcher ──────────────────────────────────────────────────────
+// JetBrains-style Ctrl+Tab Switcher. The recent-tab-previous command opens the
+// popup in this mode (see onRecentTabCommand in background.js): a list of the
+// window's tabs, most recently used first, with the previous tab selected.
+// While the modifier is held, pressing the shortcut again moves down (Shift or
+// the recent-tab-next shortcut moves up); releasing the modifier switches to
+// the selected tab. Enter or a click does the same, Escape cancels, and typing
+// any character drops into the normal search with that character.
+
+let popupPort = null;
+let portReady = false;
+const earlyPortMessages = [];
+
+let switcherActive = false;
+let switcherTabs = [];
+let switcherIndex = 0;
+let switcherShortcuts = { previous: null, next: null };
+// The same press may arrive twice: as a keydown here and as the command
+// relayed by the service worker. Whichever comes second is dropped.
+let lastSwitcherStep = { source: null, at: 0 };
+const DUPLICATE_STEP_MS = 120;
+
+/** Connects to the service worker and waits for its 'init' answer. */
+async function connectToBackground() {
+  const fallback = { mode: 'normal', order: [] };
+  try {
+    const win = await chrome.windows.getCurrent();
+    currentWindowId = win.id;
+    await loadSwitcherShortcuts();
+
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(fallback), 1000);
+      popupPort = chrome.runtime.connect({ name: 'popup' });
+      popupPort.onMessage.addListener((message) => {
+        if (message.type === 'init') {
+          clearTimeout(timer);
+          resolve(message); // anything after this waits for drainPortMessages()
+        } else if (!portReady) {
+          earlyPortMessages.push(message);
+        } else {
+          handlePortMessage(message);
+        }
+      });
+      popupPort.postMessage({ type: 'hello', windowId: win.id });
+    });
+  } catch (err) {
+    console.error(err);
+    return fallback;
+  }
+}
+
+/** Called once the popup has set itself up from the 'init' answer. */
+function drainPortMessages() {
+  portReady = true;
+  for (const message of earlyPortMessages.splice(0)) handlePortMessage(message);
+}
+
+function handlePortMessage(message) {
+  if (message.type === 'step') {
+    switcherStep(message.direction, 'remote');
+  } else if (message.type === 'release' && switcherActive) {
+    commitSwitcher();
+  }
+}
+
+const SHORTCUT_MODIFIERS = {
+  Ctrl: 'ctrl', Control: 'ctrl', MacCtrl: 'ctrl',
+  Alt: 'alt', Option: 'alt',
+  Shift: 'shift',
+  Command: 'meta', Cmd: 'meta', Meta: 'meta', Search: 'meta',
+};
+// macOS reports shortcuts as symbols, e.g. "⇧⌥Q".
+const SHORTCUT_SYMBOLS = { '⌃': 'ctrl', '⌥': 'alt', '⇧': 'shift', '⌘': 'meta' };
+const SHORTCUT_KEY_CODES = {
+  ',': 'Comma', '.': 'Period', Comma: 'Comma', Period: 'Period',
+  '↑': 'ArrowUp', '↓': 'ArrowDown', '←': 'ArrowLeft', '→': 'ArrowRight',
+  Up: 'ArrowUp', Down: 'ArrowDown', Left: 'ArrowLeft', Right: 'ArrowRight',
+  Space: 'Space', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+  Insert: 'Insert', Ins: 'Insert', Delete: 'Delete', Del: 'Delete',
+};
+
+/** "Alt+Shift+Q" or "⇧⌥Q" → { ctrl, alt, shift, meta, code }, or null. */
+function parseShortcut(text) {
+  if (!text) return null;
+  const mods = { ctrl: false, alt: false, shift: false, meta: false };
+  let keyToken;
+
+  if (text.includes('+')) {
+    const parts = text.split('+');
+    keyToken = parts.pop();
+    for (const part of parts) {
+      if (SHORTCUT_MODIFIERS[part]) mods[SHORTCUT_MODIFIERS[part]] = true;
+    }
+  } else {
+    const chars = [...text];
+    let i = 0;
+    while (i < chars.length && SHORTCUT_SYMBOLS[chars[i]]) mods[SHORTCUT_SYMBOLS[chars[i++]]] = true;
+    keyToken = chars.slice(i).join('');
+  }
+
+  let code = SHORTCUT_KEY_CODES[keyToken];
+  if (!code && /^[a-z]$/i.test(keyToken)) code = `Key${keyToken.toUpperCase()}`;
+  if (!code && /^[0-9]$/.test(keyToken)) code = `Digit${keyToken}`;
+  return code ? { ...mods, code } : null;
+}
+
+async function loadSwitcherShortcuts() {
+  const commands = await chrome.commands.getAll();
+  const shortcutOf = name => (commands.find(c => c.name === name) || {}).shortcut;
+  switcherShortcuts = {
+    previous: parseShortcut(shortcutOf('recent-tab-previous')),
+    next: parseShortcut(shortcutOf('recent-tab-next')),
+  };
+}
+
+function shortcutMatches(shortcut, event, { ignoreShift = false } = {}) {
+  return Boolean(shortcut)
+    && event.code === shortcut.code
+    && event.ctrlKey === shortcut.ctrl
+    && event.altKey === shortcut.alt
+    && event.metaKey === shortcut.meta
+    && (ignoreShift || event.shiftKey === shortcut.shift);
+}
+
+/** 1 for "older tab", -1 for "newer tab", 0 when the key isn't a switcher shortcut. */
+function isSwitcherShortcut(event) {
+  const { previous, next } = switcherShortcuts;
+  if (shortcutMatches(previous, event)) return 1;
+  if (shortcutMatches(next, event)) return -1;
+  // Adding Shift to the "previous" shortcut walks back, as in JetBrains IDEs.
+  if (previous && !previous.shift && event.shiftKey
+    && shortcutMatches(previous, event, { ignoreShift: true })) return -1;
+  return 0;
+}
+
+async function openSwitcher(initialSteps) {
+  const tabs = await chrome.tabs.query({ windowId: currentWindowId });
+  const groups = await chrome.tabGroups.query({ windowId: currentWindowId });
+  const groupById = new Map(groups.map(g => [g.id, g]));
+
+  // Recency order from the service worker; anything it didn't list goes last.
+  const rank = new Map(mruOrder.map((id, i) => [id, i]));
+  switcherTabs = [...tabs].sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    const ra = rank.has(a.id) ? rank.get(a.id) : Infinity;
+    const rb = rank.has(b.id) ? rank.get(b.id) : Infinity;
+    return ra - rb || a.index - b.index;
+  });
+
+  const listEl = document.getElementById('switcher-list');
+  listEl.replaceChildren();
+  for (const [i, tab] of switcherTabs.entries()) {
+    const item = document.createElement('li');
+    item.className = 'switcher-item' + (tab.active ? ' current' : '');
+    item.setAttribute('role', 'option');
+
+    const favicon = document.createElement('img');
+    favicon.className = 'tab-favicon';
+    favicon.src = tab.favIconUrl || '';
+    favicon.alt = '';
+    favicon.onerror = () => { favicon.style.visibility = 'hidden'; };
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'tab-title';
+    titleEl.textContent = tab.title || tab.url || '(no title)';
+    titleEl.title = tab.url || '';
+
+    const where = document.createElement('span');
+    where.className = 'switcher-group';
+    const group = groupById.get(tab.groupId);
+    if (group) {
+      const dot = document.createElement('span');
+      dot.className = `dot color-${group.color || DEFAULT_GROUP_COLOR}`;
+      where.append(dot, group.title || DEFAULT_GROUP_TITLE);
+    } else if (tab.active) {
+      where.textContent = 'current';
+    } else {
+      try { where.textContent = new URL(tab.url).hostname; } catch { /* no host */ }
+    }
+
+    item.append(favicon, titleEl, where);
+    item.addEventListener('mousemove', () => selectSwitcherItem(i));
+    item.addEventListener('click', () => {
+      selectSwitcherItem(i);
+      commitSwitcher();
+    });
+    listEl.appendChild(item);
+  }
+
+  switcherActive = true;
+  switcherIndex = 0;
+  document.body.classList.add('switcher-mode');
+  listEl.tabIndex = -1;
+  listEl.focus();
+  selectSwitcherItem(initialSteps);
+}
+
+function selectSwitcherItem(index) {
+  const items = document.querySelectorAll('#switcher-list .switcher-item');
+  if (items.length === 0) return;
+  const n = items.length;
+  items[switcherIndex]?.classList.remove('selected');
+  items[switcherIndex]?.setAttribute('aria-selected', 'false');
+  switcherIndex = ((index % n) + n) % n;
+  items[switcherIndex].classList.add('selected');
+  items[switcherIndex].setAttribute('aria-selected', 'true');
+  items[switcherIndex].scrollIntoView({ block: 'nearest' });
+}
+
+function switcherStep(direction, source) {
+  const now = performance.now();
+  if (lastSwitcherStep.source && lastSwitcherStep.source !== source
+    && now - lastSwitcherStep.at < DUPLICATE_STEP_MS) {
+    lastSwitcherStep = { source: null, at: 0 };
+    return;
+  }
+  lastSwitcherStep = { source, at: now };
+
+  if (!switcherActive) {
+    // Pressed while the normal popup was open: turn it into the switcher.
+    openSwitcher(direction).catch(console.error);
+    return;
+  }
+  selectSwitcherItem(switcherIndex + direction);
+}
+
+async function commitSwitcher() {
+  if (!switcherActive) return;
+  switcherActive = false;
+  const tab = switcherTabs[switcherIndex];
+  try {
+    if (tab && !tab.active) await chrome.tabs.update(tab.id, { active: true });
+  } catch (err) {
+    console.error('Failed to switch tab:', err);
+  }
+  window.close();
+}
+
+/** Back to the normal popup, searching for whatever was typed. */
+function leaveSwitcher(initialQuery) {
+  switcherActive = false;
+  document.body.classList.remove('switcher-mode');
+  const searchEl = document.getElementById('search');
+  searchEl.value = initialQuery;
+  searchEl.focus();
+  filterList(initialQuery);
+}
+
+function handleSwitcherKeydown(e) {
+  const direction = isSwitcherShortcut(e);
+  if (direction) {
+    e.preventDefault();
+    switcherStep(direction, 'local');
+    return;
+  }
+
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    window.close();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    commitSwitcher();
+  } else if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) {
+    e.preventDefault();
+    selectSwitcherItem(switcherIndex + 1);
+  } else if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) {
+    e.preventDefault();
+    selectSwitcherItem(switcherIndex - 1);
+  } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey && e.key !== ' ') {
+    e.preventDefault();
+    leaveSwitcher(e.key);
+  }
+}
+
+// Letting go of the shortcut's modifier is what picks the tab, as in an IDE.
+document.addEventListener('keyup', (e) => {
+  if (!switcherActive) return;
+  if (e.key !== 'Alt' && e.key !== 'Control' && e.key !== 'Meta') return;
+  if (e.altKey || e.ctrlKey || e.metaKey) return; // another modifier still held
+  commitSwitcher();
 });
 
 // ── Settings panel ───────────────────────────────────────────────────────────
@@ -897,9 +1246,23 @@ document.getElementById('save-settings-btn').addEventListener('click', async () 
 });
 
 // Load settings first — renderGroups needs the manual group's title to know
-// whether to offer the Release button — then render and focus the search bar.
+// whether to offer the Release button. Then ask the service worker whether we
+// were opened as the recent-tab switcher (and for the recency order), show
+// that or the normal list, and focus accordingly.
 (async () => {
   await loadSettings();
+  const init = await connectToBackground();
+  mruOrder = init.order || [];
+
+  if (init.mode === 'switcher') {
+    await openSwitcher(init.steps ?? 1);
+    if (init.released) {
+      commitSwitcher();
+      return;
+    }
+  }
+  drainPortMessages();
+
   await renderGroups();
-  document.getElementById('search').focus();
+  if (!switcherActive) document.getElementById('search').focus();
 })();

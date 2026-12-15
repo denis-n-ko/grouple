@@ -449,8 +449,9 @@ chrome.tabs.onDetached.addListener((tabId, detachInfo) => {
 
 // ── Most-recently-used tab switching ─────────────────────────────────────────
 // Chrome's own Ctrl+Tab walks the tab strip left to right, and extensions can
-// neither rebind Ctrl+Tab nor see when a held modifier is released. So the
-// recent-tab commands emulate an Alt+Tab-style switcher with a time window:
+// neither rebind Ctrl+Tab nor see when a held modifier is released outside
+// their own pages. The recent-tab commands normally open the switcher popup
+// (below); where that can't open, they fall back to cycling with a time window:
 // each press within MRU_CYCLE_WINDOW_MS steps one tab deeper into a snapshot
 // of the window's recency order; once the presses stop, the tab you landed on
 // becomes the most recent one. A single press therefore flips between the two
@@ -570,14 +571,133 @@ async function cycleRecentTabs(direction) {
   cycle.timer = setTimeout(endMruCycle, MRU_CYCLE_WINDOW_MS);
 }
 
+// ── Recent-tab switcher popup ────────────────────────────────────────────────
+// Like JetBrains' Ctrl+Tab Switcher: holding the shortcut's modifier opens the
+// popup as a list of the window's tabs in most-recently-used order; pressing the
+// key again moves the selection and releasing the modifier switches to it.
+//
+// Only an extension page that has focus can see the modifier being released,
+// so the flow is:
+//  1. Ask the active page's content script whether Ctrl/Alt/Cmd is still held.
+//  2. Already released (a quick tap) → switch to the previous tab at once,
+//     no popup. Like Alt+Tab, a tap flips between the two latest tabs.
+//  3. Still held, or unknown (chrome:// pages have no content script) → open
+//     the popup in switcher mode. From then on the popup watches the keys
+//     itself; a release the page sees before the popup has loaded is passed
+//     on (switcherModifiersReleased).
+//  4. If the popup can't be opened (chrome.action.openPopup needs Chrome 127+),
+//     fall back to cycleRecentTabs above.
+
+/** Set between asking for the switcher popup and the popup connecting. */
+let pendingSwitcher = null; // { windowId, steps, released, at }
+/** windowId → Port of the popup open in that window. */
+const popupPorts = new Map();
+const PENDING_SWITCHER_TTL_MS = 5000;
+
+function freshPendingSwitcher(windowId) {
+  return pendingSwitcher
+    && pendingSwitcher.windowId === windowId
+    && Date.now() - pendingSwitcher.at < PENDING_SWITCHER_TTL_MS
+    ? pendingSwitcher : null;
+}
+
+/** true / false, or null when no frame of the page could say. */
+async function areModifiersHeld(tabId) {
+  const timeout = new Promise(resolve => setTimeout(() => resolve(undefined), 150));
+  try {
+    const reply = await Promise.race([
+      chrome.tabs.sendMessage(tabId, { action: 'queryModifiers' }),
+      timeout,
+    ]);
+    return reply && typeof reply.held === 'boolean' ? reply.held : null;
+  } catch {
+    return null; // no content script in this tab
+  }
+}
+
+async function onRecentTabCommand(direction) {
+  const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!activeTab) return;
+  const { windowId } = activeTab;
+
+  // The popup is already up: let it move its own selection.
+  const port = popupPorts.get(windowId);
+  if (port) {
+    port.postMessage({ type: 'step', direction });
+    return;
+  }
+  // Asked for, not connected yet: count the press towards its first selection.
+  const pending = freshPendingSwitcher(windowId);
+  if (pending) {
+    pending.steps += direction;
+    return;
+  }
+  // Already stepping without a popup (the fallback): keep going.
+  if (mruCycle && mruCycle.windowId === windowId) {
+    await cycleRecentTabs(direction);
+    return;
+  }
+
+  if (await areModifiersHeld(activeTab.id) === false) {
+    const order = await buildMruOrder(activeTab);
+    if (order.length < 2) return;
+    const target = order[direction > 0 ? 1 : order.length - 1];
+    await chrome.tabs.update(target, { active: true });
+    return;
+  }
+
+  pendingSwitcher = { windowId, steps: direction, released: false, at: Date.now() };
+  try {
+    await chrome.action.openPopup({ windowId });
+  } catch (error) {
+    console.warn('Could not open the switcher popup, cycling instead:', error);
+    pendingSwitcher = null;
+    await cycleRecentTabs(direction);
+  }
+}
+
 // Key repeat or fast presses can fire commands faster than a step completes;
 // run them one after another so each sees the previous step's result.
 let recentTabQueue = Promise.resolve();
 function queueRecentTabStep(direction) {
   recentTabQueue = recentTabQueue
-    .then(() => cycleRecentTabs(direction))
+    .then(() => onRecentTabCommand(direction))
     .catch(console.error);
 }
+
+/**
+ * The popup connects on open and says hello with its window id. The reply
+ * tells it whether to open as the switcher, plus the window's tab ids in
+ * most-recently-used order (the switcher's list, and the popup's "Recent"
+ * section otherwise).
+ */
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'popup') return;
+  let windowId = null;
+
+  port.onMessage.addListener(async (message) => {
+    if (message.type !== 'hello') return;
+    windowId = message.windowId;
+    popupPorts.set(windowId, port);
+
+    const switcher = freshPendingSwitcher(windowId);
+    if (switcher) pendingSwitcher = null;
+
+    const [activeTab] = await chrome.tabs.query({ active: true, windowId });
+    const order = activeTab ? await buildMruOrder(activeTab) : [];
+    port.postMessage({
+      type: 'init',
+      mode: switcher ? 'switcher' : 'normal',
+      steps: switcher ? switcher.steps : 0,
+      released: switcher ? switcher.released : false,
+      order,
+    });
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (windowId !== null && popupPorts.get(windowId) === port) popupPorts.delete(windowId);
+  });
+});
 
 chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
   if (mruCycle && mruCycle.windowId === windowId && mruCycle.expected.delete(tabId)) {
@@ -745,6 +865,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(() => sendResponse({ ok: true }))
       .catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
+  } else if (message.action === 'switcherModifiersReleased') {
+    // The page saw Ctrl/Alt/Cmd let go while the switcher popup was opening.
+    const windowId = sender.tab ? sender.tab.windowId : null;
+    const port = popupPorts.get(windowId);
+    if (port) {
+      port.postMessage({ type: 'release' });
+    } else {
+      const pending = freshPendingSwitcher(windowId);
+      if (pending) pending.released = true;
+    }
+    return false;
   } else if (message.action === 'closeWorkGroup') {
     closeWorkGroup(message.windowId)
       .then(closed => sendResponse({ ok: true, closed }))

@@ -101,3 +101,51 @@ window.addEventListener('keyup', (event) => {
 
 window.addEventListener('mousedown', resetShiftSequence, true);
 window.addEventListener('blur', resetShiftSequence);
+
+// ── Modifier state for the recent-tab switcher ───────────────────────────────
+// When a recent-tab shortcut fires, the service worker asks whether Ctrl/Alt/Cmd
+// is still held: a quick tap switches tabs straight away, a held key opens the
+// switcher popup (see onRecentTabCommand in background.js). Only the modifier
+// flags of key events are looked at; no key is recorded or sent anywhere.
+
+let modifiersHeld = false;
+let modifiersKnown = false; // false until a key event has been seen since focus
+let watchingRelease = false;
+
+function trackModifiers(event) {
+  modifiersHeld = event.ctrlKey || event.altKey || event.metaKey;
+  modifiersKnown = true;
+  if (watchingRelease && !modifiersHeld) {
+    watchingRelease = false;
+    try {
+      chrome.runtime.sendMessage({ action: 'switcherModifiersReleased' }).catch(() => {});
+    } catch {
+      /* extension context invalidated – ignore */
+    }
+  }
+}
+
+window.addEventListener('keydown', trackModifiers, true);
+window.addEventListener('keyup', trackModifiers, true);
+window.addEventListener('blur', () => {
+  modifiersKnown = false;
+  watchingRelease = false;
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.action !== 'queryModifiers') return false;
+  // Every frame gets the question; only the one with keyboard focus answers.
+  // A parent of a focused iframe also "has focus", but its keys go to the iframe.
+  if (!document.hasFocus()) return false;
+  const focused = document.activeElement;
+  if (focused && (focused.tagName === 'IFRAME' || focused.tagName === 'FRAME')) return false;
+  if (!modifiersKnown) {
+    sendResponse({ held: null });
+    return false;
+  }
+  // Still held: report the release too, in case it happens before the popup
+  // has loaded and can see it for itself.
+  watchingRelease = modifiersHeld;
+  sendResponse({ held: modifiersHeld });
+  return false;
+});
